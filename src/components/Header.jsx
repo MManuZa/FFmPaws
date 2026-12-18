@@ -1,19 +1,7 @@
 import React from 'react';
-import { RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
 import logoUrl from '../FFmpawslogo.svg';
 
 export default function Header({ engineState, onRetryEngine }) {
-  const getStatusIcon = () => {
-    switch (engineState.status) {
-      case 'ready':
-        return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />;
-      case 'error':
-        return <AlertCircle className="w-3.5 h-3.5 text-red-400" />;
-      default:
-        return <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin" />;
-    }
-  };
-
   return (
     <header>
       <div className="brand">

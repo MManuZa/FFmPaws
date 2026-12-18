@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Scissors, Play, Pause } from 'lucide-react';
 
 function formatTime(seconds) {
@@ -54,11 +54,15 @@ export default function TrimTool({ file, trimStart, trimEnd, onTrimChange, onDur
   const [videoUrl, setVideoUrl] = useState(null);
 
   useEffect(() => {
+    setIsPlaying(false);
+    setCurrentTime(0);
     if (file instanceof Blob) {
       const url = URL.createObjectURL(file);
       setVideoUrl(url);
       return () => URL.revokeObjectURL(url);
     }
+    setVideoUrl(null);
+    setDuration(0);
     return undefined;
   }, [file]);
 
@@ -98,7 +102,7 @@ export default function TrimTool({ file, trimStart, trimEnd, onTrimChange, onDur
   };
 
   const handleTimelineMouseDown = (e, handle) => {
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     e.stopPropagation();
     setDragging(handle);
   };
@@ -117,9 +121,13 @@ export default function TrimTool({ file, trimStart, trimEnd, onTrimChange, onDur
   useEffect(() => {
     if (!dragging) return;
     const handleMove = (e) => {
+      if (e.type === 'touchmove' && e.cancelable) {
+        e.preventDefault();
+      }
       if (!timelineRef.current || !duration) return;
       const rect = timelineRef.current.getBoundingClientRect();
-      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      if (!rect.width) return;
+      const clientX = e.touches && e.touches.length > 0 ? e.touches[0].clientX : e.clientX;
       let pct = (clientX - rect.left) / rect.width;
       pct = Math.min(1, Math.max(0, pct));
       const timeVal = pct * duration;
@@ -138,13 +146,15 @@ export default function TrimTool({ file, trimStart, trimEnd, onTrimChange, onDur
     const handleUp = () => setDragging(null);
     window.addEventListener('mousemove', handleMove);
     window.addEventListener('mouseup', handleUp);
-    window.addEventListener('touchmove', handleMove);
+    window.addEventListener('touchmove', handleMove, { passive: false });
     window.addEventListener('touchend', handleUp);
+    window.addEventListener('touchcancel', handleUp);
     return () => {
       window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('mouseup', handleUp);
       window.removeEventListener('touchmove', handleMove);
       window.removeEventListener('touchend', handleUp);
+      window.removeEventListener('touchcancel', handleUp);
     };
   }, [dragging, duration, trimStart, trimEnd, onTrimChange]);
 
@@ -168,7 +178,6 @@ export default function TrimTool({ file, trimStart, trimEnd, onTrimChange, onDur
             onTimeUpdate={handleTimeUpdate}
             onEnded={() => setIsPlaying(false)}
             playsInline
-            muted
           />
           <button className="trim-play-btn" onClick={togglePlay}>
             {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-current" />}

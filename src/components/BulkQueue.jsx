@@ -73,7 +73,7 @@ export default function BulkQueue({
               statusIcon = <CheckCircle2 className="w-4 h-4" />;
               statusClass = 'done';
             } else if (result?.status === 'error') {
-              statusIcon = <AlertCircle className="w-4 h-4" />;
+              statusIcon = <span title={result.error || 'Error al procesar'}><AlertCircle className="w-4 h-4" /></span>;
               statusClass = 'error';
             } else if (isCurrent) {
               statusIcon = <Loader className="w-4 h-4 animate-spin" />;

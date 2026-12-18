@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, RefreshCw, Sparkles, FileVideo, HardDrive, Percent, Maximize2, ArrowRight } from 'lucide-react';
+import { Download, RefreshCw, Sparkles, ArrowRight } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { formatBytes, stripExt } from '../utils/files';
 import VideoCompareViewer from './VideoCompareViewer';
@@ -15,7 +15,9 @@ export default function ResultStats({
 }) {
   const originalSize = originalFile?.size || 0;
   const compressedSize = compressedBlob?.size || 0;
-  const savingsPct = Math.max(0, Math.round((1 - compressedSize / originalSize) * 100));
+  const savingsPct = originalSize > 0
+    ? Math.max(0, Math.round((1 - compressedSize / originalSize) * 100))
+    : 0;
   const isLarger = originalSize > 0 && compressedSize >= originalSize;
 
   // Crear y revocar el ObjectURL dentro de useEffect para que sobreviva al doble montaje de StrictMode.
@@ -81,15 +83,17 @@ export default function ResultStats({
           <div className="lbl">Ahorro Obtenido</div>
         </div>
         <div className="stat-card">
-          <div className="num">{resolution || '1080p'}</div>
+          <div className="num">{resolution || '—'}</div>
           <div className="lbl">Resolución Salida</div>
         </div>
       </div>
 
-      <VideoCompareViewer
-        originalUrl={originalUrl}
-        compressedUrl={compressedUrl}
-      />
+      {originalUrl && (
+        <VideoCompareViewer
+          originalUrl={originalUrl}
+          compressedUrl={compressedUrl}
+        />
+      )}
 
       <div className="download-row">
         <a

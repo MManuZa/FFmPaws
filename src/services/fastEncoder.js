@@ -5,7 +5,7 @@
  * Si algo no está soportado (codec de entrada, falta de VideoEncoder, etc.) lanza
  * FastUnsupportedError y el orquestador cae automáticamente al motor ffmpeg.wasm.
  */
-import { CancelError, getExt } from '../utils/files';
+import { CancelError, calculateTargetBitrate } from '../utils/files.js';
 
 export class FastUnsupportedError extends Error {
   constructor(msg) {
@@ -59,8 +59,10 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
     const totalDuration = probe?.duration || (await input.computeDuration());
 
     // ---- Trim ----
-    const t0 = Math.max(0, extras?.trimStart || 0);
-    const t1 = extras?.trimEnd > 0 ? Math.min(extras.trimEnd, totalDuration || Infinity) : 0;
+    const rawT0 = Math.max(0, extras?.trimStart || 0);
+    const t0 = totalDuration ? Math.min(rawT0, Math.max(0, totalDuration - 0.1)) : rawT0;
+    const rawT1 = extras?.trimEnd > 0 ? Math.min(extras.trimEnd, totalDuration || Infinity) : 0;
+    const t1 = rawT1 > t0 + 0.05 ? rawT1 : 0;
     const hasTrim = t0 > 0.05 || (t1 > 0 && totalDuration && t1 < totalDuration - 0.05);
     const outDuration = hasTrim ? Math.max(0.1, (t1 || totalDuration) - t0) : totalDuration;
 
@@ -77,11 +79,24 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
       crop = { left, top, width: cropW, height: cropH };
     }
 
+    // ---- Target MB (calculado antes de escalar para aplicar autoescala si width === 0) ----
+    const target = settings.targetSizeMB > 0 && outDuration > 0
+      ? calculateTargetBitrate({
+          targetSizeMB: settings.targetSizeMB,
+          durationSec: outDuration,
+          audioBitrate: settings.audioBitrate,
+          muteAudio: settings.muteAudio,
+          sourceFileSizeBytes: file.size,
+          sourceDurationSec: totalDuration,
+        })
+      : null;
+
     // ---- Escala ----
+    const effectiveMaxWidth = settings.width > 0 ? settings.width : (target?.suggestedWidth || 0);
     let outW = cropW;
     let outH = cropH;
-    if (settings.width > 0 && cropW > settings.width) {
-      outW = even(settings.width);
+    if (effectiveMaxWidth > 0 && cropW > effectiveMaxWidth) {
+      outW = even(effectiveMaxWidth);
       outH = even((cropH * outW) / cropW);
     } else {
       outW = even(cropW);
@@ -101,17 +116,26 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
 
     const outFps = settings.fps > 0 ? Math.min(settings.fps, srcFps) : Math.min(srcFps, 60);
     const wantAudio = !settings.muteAudio;
-    const audioBps = wantAudio ? parseKbps(settings.audioBitrate) : 0;
+    const audioBps = wantAudio ? (target ? target.audioBps : parseKbps(settings.audioBitrate)) : 0;
 
-    let videoBitrate = outW * outH * outFps * bitsPerPixel(settings.crf);
-    // Nunca generar un archivo más pesado que el original: tope al 85% del bitrate de origen
-    // (ajustado por la proporción de píxeles si se achicó la imagen).
-    if (srcVideoBitrate) {
-      const pixelRatio = (outW * outH) / (srcW * srcH);
-      const cap = srcVideoBitrate * 0.85 * Math.max(pixelRatio, 0.35);
-      videoBitrate = Math.min(videoBitrate, cap);
+    let videoBitrate;
+    if (target) {
+      videoBitrate = target.videoBps;
+      if (srcVideoBitrate) {
+        videoBitrate = Math.min(videoBitrate, srcVideoBitrate * 0.95);
+      }
+      videoBitrate = Math.round(Math.max(100_000, videoBitrate));
+    } else {
+      videoBitrate = outW * outH * outFps * bitsPerPixel(settings.crf);
+      // Nunca generar un archivo más pesado que el original: tope al 85% del bitrate de origen
+      // (ajustado por la proporción de píxeles si se achicó la imagen).
+      if (srcVideoBitrate) {
+        const pixelRatio = (outW * outH) / (srcW * srcH);
+        const cap = srcVideoBitrate * 0.85 * Math.max(pixelRatio, 0.35);
+        videoBitrate = Math.min(videoBitrate, cap);
+      }
+      videoBitrate = Math.round(Math.max(150_000, videoBitrate));
     }
-    videoBitrate = Math.round(Math.max(150_000, videoBitrate));
 
     const canAvc = await canEncodeVideo('avc', { width: outW, height: outH, bitrate: videoBitrate });
     if (!canAvc) throw new FastUnsupportedError('El navegador no puede codificar H.264 a esta resolución');
@@ -120,7 +144,9 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
 
     onLog?.(
       `[rápido] ${srcW}x${srcH} → ${outW}x${outH} @${outFps.toFixed(0)}fps · ` +
-      `video ${(videoBitrate / 1e6).toFixed(2)} Mbps · audio ${wantAudio ? (aacOk ? 'AAC' : 'original/auto') : 'sin audio'}`
+      `video ${(videoBitrate / 1e6).toFixed(2)} Mbps` +
+      (target ? ` (objetivo ${settings.targetSizeMB} MB)` : '') +
+      ` · audio ${wantAudio ? (aacOk ? 'AAC' : 'original/auto') : 'sin audio'}`
     );
 
     // ---- Marca de agua (se dibuja sobre el frame ya recortado/escalado) ----
@@ -128,8 +154,16 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
     const wm = extras?.watermark;
     if (wm?.file) {
       bitmap = await createImageBitmap(wm.file);
-      const canvas = new OffscreenCanvas(outW, outH);
+      let canvas;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        canvas = new OffscreenCanvas(outW, outH);
+      } else {
+        canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+      }
       const ctx = canvas.getContext('2d');
+      if (!ctx) throw new FastUnsupportedError('No se pudo crear contexto 2D para marca de agua');
       const wmW = Math.max(2, Math.round((outW * wm.scale) / 100));
       const wmH = Math.max(2, Math.round((wmW * bitmap.height) / bitmap.width));
       const wmX = Math.max(0, Math.min(Math.round((outW * wm.x) / 100), outW - wmW));
@@ -182,12 +216,13 @@ export async function fastCompress({ file, settings, extras, probe, onStatus, on
 
     const started = performance.now();
     conversion.onProgress = (p) => {
-      const pct = Math.min(99, Math.round(p * 100));
+      const clamped = Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : 0;
+      const pct = Math.min(99, Math.round(clamped * 100));
       const elapsed = (performance.now() - started) / 1000;
-      const speed = outDuration ? (p * outDuration) / Math.max(elapsed, 0.001) : 0;
+      const speed = outDuration ? (clamped * outDuration) / Math.max(elapsed, 0.001) : 0;
       onProgress?.({
         pct,
-        etaSec: p > 0.02 ? (elapsed / p) * (1 - p) : null,
+        etaSec: clamped > 0.02 ? (elapsed / clamped) * (1 - clamped) : null,
         speed,
       });
     };

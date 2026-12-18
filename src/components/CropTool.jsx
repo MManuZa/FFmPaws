@@ -25,6 +25,9 @@ export default function CropTool({ file, cropRect, onCropChange }) {
       setVideoUrl(url);
       return () => URL.revokeObjectURL(url);
     }
+    setVideoUrl(null);
+    setVideoDims({ w: 0, h: 0 });
+    setDisplayDims({ w: 0, h: 0 });
     return undefined;
   }, [file]);
 
@@ -62,7 +65,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
 
   const applyAspectRatio = (ratioId) => {
     setAspectRatio(ratioId);
-    if (ratioId === 'free') return;
+    if (ratioId === 'free' || !videoDims.w || !videoDims.h) return;
 
     const [rw, rh] = ratioId.split(':').map(Number);
     const targetAR = rw / rh;
@@ -85,8 +88,9 @@ export default function CropTool({ file, cropRect, onCropChange }) {
   const getPosPct = useCallback((e) => {
     if (!containerRef.current || !displayDims.w) return { px: 0, py: 0 };
     const containerRect = containerRef.current.getBoundingClientRect();
-    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    const touch = e.touches && e.touches.length > 0 ? e.touches[0] : null;
+    const clientX = touch ? touch.clientX : e.clientX;
+    const clientY = touch ? touch.clientY : e.clientY;
     const offsetX = (containerRect.width - displayDims.w) / 2;
     const offsetY = (containerRect.height - displayDims.h) / 2;
     const px = ((clientX - containerRect.left - offsetX) / displayDims.w) * 100;
@@ -95,7 +99,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
   }, [displayDims]);
 
   const handleMouseDown = (e, type) => {
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     e.stopPropagation();
     const { px, py } = getPosPct(e);
     setDragging(type);
@@ -106,6 +110,9 @@ export default function CropTool({ file, cropRect, onCropChange }) {
     if (!dragging) return;
 
     const handleMove = (e) => {
+      if (e.type === 'touchmove' && e.cancelable) {
+        e.preventDefault();
+      }
       const { px, py } = getPosPct(e);
       const dx = px - dragStart.x;
       const dy = py - dragStart.y;
@@ -139,7 +146,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
         nw = Math.min(nw, 100 - r.x);
         nh = Math.min(nh, 100 - r.y);
 
-        if (aspectRatio !== 'free') {
+        if (aspectRatio !== 'free' && videoDims.w && videoDims.h) {
           const [aw, ah] = aspectRatio.split(':').map(Number);
           const targetAR = aw / ah;
           const videoAR = videoDims.w / videoDims.h;
@@ -160,7 +167,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
         nw = r.x + r.w - nx;
         nh = r.y + r.h - ny;
 
-        if (aspectRatio !== 'free') {
+        if (aspectRatio !== 'free' && videoDims.w && videoDims.h) {
           const [aw, ah] = aspectRatio.split(':').map(Number);
           const targetAR = aw / ah;
           const videoAR = videoDims.w / videoDims.h;
@@ -177,7 +184,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
         ny = Math.max(0, ny);
         nh = r.y + r.h - ny;
 
-        if (aspectRatio !== 'free') {
+        if (aspectRatio !== 'free' && videoDims.w && videoDims.h) {
           const [aw, ah] = aspectRatio.split(':').map(Number);
           const targetAR = aw / ah;
           const videoAR = videoDims.w / videoDims.h;
@@ -194,7 +201,7 @@ export default function CropTool({ file, cropRect, onCropChange }) {
         nw = r.x + r.w - nx;
         nh = Math.min(nh, 100 - r.y);
 
-        if (aspectRatio !== 'free') {
+        if (aspectRatio !== 'free' && videoDims.w && videoDims.h) {
           const [aw, ah] = aspectRatio.split(':').map(Number);
           const targetAR = aw / ah;
           const videoAR = videoDims.w / videoDims.h;
@@ -208,13 +215,15 @@ export default function CropTool({ file, cropRect, onCropChange }) {
     const handleUp = () => setDragging(null);
     window.addEventListener('mousemove', handleMove);
     window.addEventListener('mouseup', handleUp);
-    window.addEventListener('touchmove', handleMove);
+    window.addEventListener('touchmove', handleMove, { passive: false });
     window.addEventListener('touchend', handleUp);
+    window.addEventListener('touchcancel', handleUp);
     return () => {
       window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('mouseup', handleUp);
       window.removeEventListener('touchmove', handleMove);
       window.removeEventListener('touchend', handleUp);
+      window.removeEventListener('touchcancel', handleUp);
     };
   }, [dragging, dragStart, getPosPct, onCropChange, aspectRatio, videoDims]);
 

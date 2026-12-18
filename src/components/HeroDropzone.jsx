@@ -1,8 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { UploadCloud, Film, ShieldCheck } from 'lucide-react';
-import { formatBytes, isVideoFile } from '../utils/files';
+import { formatBytes, formatDuration, isVideoFile } from '../utils/files';
 
-export default function HeroDropzone({ currentFile, onFilesSelect, onChangeFile, onError }) {
+export default function HeroDropzone({ currentFile, videoInfo, onFilesSelect, onChangeFile, onError }) {
   const fileInputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -90,7 +90,11 @@ export default function HeroDropzone({ currentFile, onFilesSelect, onChangeFile,
                 <div className="file-name" title={currentFile.name}>
                   {currentFile.name}
                 </div>
-                <div className="file-meta">{formatBytes(currentFile.size)}</div>
+                <div className="file-meta">
+                  {formatBytes(currentFile.size)}
+                  {videoInfo?.width > 0 && videoInfo?.height > 0 && ` · ${videoInfo.width}×${videoInfo.height}`}
+                  {videoInfo?.duration > 0 && ` · ${formatDuration(videoInfo.duration)}`}
+                </div>
               </div>
             </div>
             <button className="change-btn" onClick={onChangeFile}>

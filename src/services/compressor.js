@@ -10,10 +10,11 @@ import { CancelError, probeVideo } from '../utils/files';
 export { webCodecsAvailable };
 
 export async function compressVideo({
-  file, settings, extras, engine = 'auto', onStatus, onProgress, onLog, onEngine, signal,
+  file, settings, extras, engine = 'auto', probe: initialProbe = null,
+  onStatus, onProgress, onLog, onEngine, signal,
 }) {
   if (signal?.aborted) throw new CancelError();
-  const probe = await probeVideo(file);
+  let probe = initialProbe?.duration > 0 ? initialProbe : await probeVideo(file);
 
   const common = { file, settings, extras, probe, onStatus, onProgress, onLog, signal };
 
@@ -31,6 +32,21 @@ export async function compressVideo({
     }
   }
 
-  const blob = await ffmpegCompress({ ...common, onEngine });
+  // Fallback liviano de demux para obtener duración en contenedores que <video> no decodifica (ej. MKV/HEVC)
+  if (settings?.targetSizeMB > 0 && !(probe?.duration > 0)) {
+    let mbInput = null;
+    try {
+      const { Input, BlobSource, ALL_FORMATS } = await import('mediabunny');
+      mbInput = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+      const d = await mbInput.computeDuration();
+      if (Number.isFinite(d) && d > 0) {
+        probe = { ...probe, duration: d };
+      }
+    } catch { /* fallback a CRF dentro de ffmpegCompress */ } finally {
+      try { mbInput?.dispose?.(); } catch { /* noop */ }
+    }
+  }
+
+  const blob = await ffmpegCompress({ ...common, probe, onEngine });
   return { blob, engine: 'wasm' };
 }

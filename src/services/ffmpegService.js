@@ -11,10 +11,10 @@
  *  - Cadena de filtros más barata (fps -> crop -> scale) y escalado bilinear.
  */
 import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { fetchFile } from '@ffmpeg/util';
-import { CancelError, getExt } from '../utils/files';
+import { fetchFile, toBlobURL } from '@ffmpeg/util';
+import { CancelError, getExt, calculateTargetBitrate } from '../utils/files.js';
 
-export { formatBytes } from '../utils/files';
+export { formatBytes } from '../utils/files.js';
 
 let instance = null; // { ffmpeg, threaded }
 let loadPromise = null;
@@ -25,6 +25,7 @@ export const canUseThreads = () =>
 export const getThreadCount = () => Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4));
 
 const coreBase = (dir) => `${window.location.origin}${import.meta.env.BASE_URL}ffmpeg/${dir}`;
+const CDN_CORE_BASE = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm';
 
 async function loadCore(onStatus, threaded) {
   const base = coreBase(threaded ? 'mt' : 'st');
@@ -34,15 +35,38 @@ async function loadCore(onStatus, threaded) {
     text: threaded ? `Cargando motor multihilo (${getThreadCount()} hilos)...` : 'Cargando motor de respaldo...',
     pct: 30,
   });
-  await ffmpeg.load({
-    coreURL: `${base}/ffmpeg-core.js`,
-    wasmURL: `${base}/ffmpeg-core.wasm`,
-    ...(threaded ? { workerURL: `${base}/ffmpeg-core.worker.js` } : {}),
-  });
-  return { ffmpeg, threaded };
+  try {
+    await ffmpeg.load({
+      coreURL: `${base}/ffmpeg-core.js`,
+      wasmURL: `${base}/ffmpeg-core.wasm`,
+      ...(threaded ? { workerURL: `${base}/ffmpeg-core.worker.js` } : {}),
+    });
+    return { ffmpeg, threaded };
+  } catch (err) {
+    try { ffmpeg.terminate(); } catch { /* noop */ }
+    throw err;
+  }
 }
 
-/** Singleton con carga perezosa. Intenta multihilo y, si falla, cae a un solo hilo. */
+async function loadCoreFromCDN(onStatus) {
+  const ffmpeg = new FFmpeg();
+  onStatus?.({
+    status: 'loading',
+    text: 'Descargando motor de respaldo desde CDN...',
+    pct: 35,
+  });
+  try {
+    const coreURL = await toBlobURL(`${CDN_CORE_BASE}/ffmpeg-core.js`, 'text/javascript');
+    const wasmURL = await toBlobURL(`${CDN_CORE_BASE}/ffmpeg-core.wasm`, 'application/wasm');
+    await ffmpeg.load({ coreURL, wasmURL });
+    return { ffmpeg, threaded: false };
+  } catch (err) {
+    try { ffmpeg.terminate(); } catch { /* noop */ }
+    throw err;
+  }
+}
+
+/** Singleton con carga perezosa. Intenta multihilo local, luego un hilo local y finalmente CDN. */
 export async function getFFmpeg(onStatus) {
   if (instance?.ffmpeg.loaded) return instance;
   if (loadPromise) return loadPromise;
@@ -57,7 +81,14 @@ export async function getFFmpeg(onStatus) {
         console.warn('Núcleo multihilo no disponible, usando un solo hilo:', err);
       }
     }
-    if (!result) result = await loadCore(onStatus, false);
+    if (!result) {
+      try {
+        result = await loadCore(onStatus, false);
+      } catch (localErr) {
+        console.warn('Carga local de FFmpeg falló, reintentando vía CDN:', localErr);
+        result = await loadCoreFromCDN(onStatus);
+      }
+    }
     instance = result;
     onStatus?.({
       status: 'ready',
@@ -80,7 +111,15 @@ const timeToSec = (h, m, s) => parseInt(h, 10) * 3600 + parseInt(m, 10) * 60 + p
 /**
  * Construye los argumentos de ffmpeg. Exportada para poder probarla de forma aislada.
  */
-export function buildArgs({ inputPath, outputName, watermarkName, settings, extras, threads }) {
+export function buildArgs({
+  inputPath,
+  outputName,
+  watermarkName,
+  settings,
+  extras,
+  threads,
+  targetVideoBps = 0,
+}) {
   const args = ['-hide_banner', '-nostdin'];
   const hasTrimStart = extras?.trimStart > 0;
 
@@ -100,15 +139,19 @@ export function buildArgs({ inputPath, outputName, watermarkName, settings, extr
   if (settings.fps > 0) vf.push(`fps=${settings.fps}`);
 
   const c = extras?.cropRect;
-  if (c && (c.x !== 0 || c.y !== 0 || c.w !== 100 || c.h !== 100)) {
+  const hasCrop = !!(c && (c.x !== 0 || c.y !== 0 || c.w !== 100 || c.h !== 100));
+  if (hasCrop) {
     const f = (v) => (v / 100).toFixed(5);
-    // Dimensiones pares: requisito de yuv420p / H.264.
+    // Dimensiones pares (>= 2px): requisito de yuv420p / H.264.
     vf.push(
-      `crop='trunc(iw*${f(c.w)}/2)*2':'trunc(ih*${f(c.h)}/2)*2':'trunc(iw*${f(c.x)}/2)*2':'trunc(ih*${f(c.y)}/2)*2'`
+      `crop='max(2,trunc(iw*${f(c.w)}/2)*2)':'max(2,trunc(ih*${f(c.h)}/2)*2)':'trunc(iw*${f(c.x)}/2)*2':'trunc(ih*${f(c.y)}/2)*2'`
     );
   }
   if (settings.width > 0) {
-    vf.push(`scale='min(${settings.width},iw)':-2:flags=bilinear`);
+    vf.push(`scale='max(2,trunc(min(${settings.width},iw)/2)*2)':-2:flags=bilinear`);
+  } else if (!hasCrop) {
+    // Asegurar dimensiones pares sin reescalar si el video original tiene ancho/alto impar.
+    vf.push('pad=ceil(iw/2)*2:ceil(ih/2)*2');
   }
 
   if (watermarkName) {
@@ -122,7 +165,7 @@ export function buildArgs({ inputPath, outputName, watermarkName, settings, extr
     const graph =
       base +
       `[1:v]format=rgba,colorchannelmixer=aa=${op}[wm0];` +
-      `[wm0][base]scale2ref=w='trunc(main_w*${sc}/2)*2':h='trunc(ow/a/2)*2'[wm][b2];` +
+      `[wm0][base]scale2ref=w='max(2,trunc(main_w*${sc}/2)*2)':h='max(2,trunc(ow/a/2)*2)'[wm][b2];` +
       `[b2][wm]overlay='min(main_w*${px},main_w-overlay_w)':'min(main_h*${py},main_h-overlay_h)'[out]`;
     args.push('-filter_complex', graph, '-map', '[out]');
   } else {
@@ -142,7 +185,16 @@ export function buildArgs({ inputPath, outputName, watermarkName, settings, extr
   args.push(
     '-c:v', 'libx264',
     '-preset', settings.presetSpeed || 'superfast',
-    '-crf', String(settings.crf),
+  );
+  if (targetVideoBps > 0) {
+    const kbps = Math.max(100, Math.round(targetVideoBps / 1000));
+    const maxrateKbps = Math.round(kbps * 1.15);
+    const bufsizeKbps = Math.round(kbps * 2);
+    args.push('-b:v', `${kbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`);
+  } else {
+    args.push('-crf', String(settings.crf));
+  }
+  args.push(
     '-pix_fmt', 'yuv420p',
     '-max_muxing_queue_size', '1024',
     '-movflags', '+faststart',
@@ -159,7 +211,7 @@ export async function ffmpegCompress({ file, settings, extras, probe, onStatus, 
 
   const stamp = Date.now();
   const ext = getExt(file.name);
-  const inputName = `input${ext}`;
+  const inputName = `input_${stamp}${ext}`;
   const outputName = `output_${stamp}.mp4`;
   const wmName = extras?.watermark?.file ? `wm_${stamp}${getExt(extras.watermark.file.name, '.png')}` : null;
   const mountDir = `/in_${stamp}`;
@@ -218,9 +270,43 @@ export async function ffmpegCompress({ file, settings, extras, probe, onStatus, 
 
     if (wmName) await ffmpeg.writeFile(wmName, await fetchFile(extras.watermark.file));
 
+    const effectiveSettings = { ...settings };
+    let targetVideoBps = 0;
+    if (settings.targetSizeMB > 0) {
+      if (expected > 0) {
+        const target = calculateTargetBitrate({
+          targetSizeMB: settings.targetSizeMB,
+          durationSec: expected,
+          audioBitrate: settings.audioBitrate,
+          muteAudio: settings.muteAudio,
+          sourceFileSizeBytes: file.size,
+          sourceDurationSec: probe?.duration || expected,
+        });
+        if (target) {
+          targetVideoBps = target.videoBps;
+          if (!effectiveSettings.width && target.suggestedWidth) {
+            effectiveSettings.width = target.suggestedWidth;
+          }
+          if (target.effectiveAudioBitrate) {
+            effectiveSettings.audioBitrate = target.effectiveAudioBitrate;
+          }
+          onLog?.(
+            `[ffmpeg] objetivo ${settings.targetSizeMB} MB -> video ~${(target.videoBps / 1e6).toFixed(2)} Mbps` +
+            (target.suggestedWidth && !settings.width ? ` · escala auto máx. ${target.suggestedWidth}px` : '')
+          );
+        }
+      } else {
+        effectiveSettings.crf = settings.crf || 24;
+        onLog?.(
+          `[ffmpeg] no se pudo determinar la duración del contenedor; usando CRF ${effectiveSettings.crf} de respaldo.`
+        );
+      }
+    }
+
     const args = buildArgs({
-      inputPath, outputName, watermarkName: wmName, settings, extras,
+      inputPath, outputName, watermarkName: wmName, settings: effectiveSettings, extras,
       threads: threaded ? getThreadCount() : 1,
+      targetVideoBps,
     });
 
     onStatus?.(threaded ? `Comprimiendo (${getThreadCount()} hilos)...` : 'Comprimiendo...');
